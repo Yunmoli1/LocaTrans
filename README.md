@@ -4,11 +4,8 @@
 
 无需 GPU、无需配置大模型、无需安装 Python（提供独立绿色版），打开即用，纯 CPU 本地推理，支持**双语对照 PDF、图片智能抹底嵌字、全屏框选悬浮 OCR 翻译、多词库术语锁词**。
 
----
-
+<!-- 效果演示图就绪后，将图片放入 docs/assets/ 并取消下方注释即可在首页展示：
 ## 效果一览
-
-> 提示：将真实演示图放入 [`docs/assets/`](docs/assets/README.md) 后下方对比图将自动呈现。
 
 ### 1. 学术论文 PDF 左右双语对照（图片 / 表格 / 独立公式不乱）
 ![PDF 双语对照效果](docs/assets/demo-pdf-bilingual.png)
@@ -18,6 +15,7 @@
 
 ### 3. `Alt+Shift+S` 全屏框选 OCR 轻量浮窗（截完自动写入剪贴板）
 ![全局框选悬浮翻译演示](docs/assets/demo-snip-popup.gif)
+-->
 
 ---
 
