@@ -1,0 +1,23 @@
+# LocaTrans 核心运行时依赖（无需 PyTorch / transformers，纯 CPU 离线运行）
+# 已在 Windows 11 + Python 3.13 实测验证
+
+# 桌面 GUI
+PySide6>=6.8.0
+
+# 本地神经机器翻译推理与分词
+ctranslate2>=4.5.0
+sentencepiece>=0.2.0
+pysbd>=0.3.4
+huggingface-hub>=0.26.0
+
+# 离线 OCR 与图片智能抹底回填
+rapidocr-onnxruntime>=1.2.0
+onnxruntime>=1.19.0
+opencv-python>=4.10.0
+Pillow>=10.4.0
+
+# 多格式文档原样保真解析与重绘
+PyMuPDF>=1.25.0
+python-docx>=1.1.0
+openpyxl>=3.1.0
+python-pptx>=1.0.0
