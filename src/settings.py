@@ -21,6 +21,7 @@ DEFAULTS: dict = {
     "hf_endpoint": "https://hf-mirror.com",
     "last_pair": "en>zh",
     "auto_translate": False,
+    "auto_detect_lang": True,
 }
 
 

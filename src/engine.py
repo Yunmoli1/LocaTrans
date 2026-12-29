@@ -877,3 +877,168 @@ class Translator:
         tail = settled_block()
         if tail:
             yield tail, done, total
+
+
+# ---- 轻量本地语种检测与自动切换引擎决策（零外部依赖，微秒级） ----
+
+_URL_EMAIL_RE = re.compile(r"https?://\S+|www\.\S+|\b[\w.+-]+@[\w-]+\.[\w.-]+\b", re.I)
+_HAN_ONLY_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
+_LATIN_CHAR_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿŒœÆæ]")
+_LATIN_WORD_RE = re.compile(r"[a-zà-öø-ÿœæ]+")
+
+_STOPWORDS_EN = {
+    "the", "is", "are", "was", "were", "have", "has", "had", "that", "this",
+    "with", "from", "for", "not", "but", "you", "they", "what", "when",
+    "where", "which", "will", "would", "can", "could", "should", "into",
+    "about", "there", "their", "your", "been", "and", "of", "to", "in",
+}
+_STOPWORDS_FR = {
+    "les", "des", "une", "dans", "pour", "pas", "que", "qui", "avec", "sur",
+    "sont", "mais", "nous", "vous", "très", "tout", "cette", "aussi", "être",
+    "avoir", "fait", "comme", "plus", "est", "aux", "ces", "chez", "sans",
+    "dont", "où", "je", "suis", "bonjour", "merci", "comment", "allez",
+}
+_STOPWORDS_DE = {
+    "der", "die", "das", "und", "ist", "nicht", "ein", "eine", "mit", "auf",
+    "für", "sich", "von", "den", "dem", "des", "sind", "auch", "wir", "sie",
+    "werden", "haben", "oder", "aber", "über", "nach", "bei", "aus", "zum",
+    "zur", "wird", "ich", "sehr", "guten", "danke", "bitte", "kann",
+}
+_STOPWORDS_ES = {
+    "los", "las", "que", "por", "para", "con", "una", "del", "como", "pero",
+    "más", "este", "esta", "está", "son", "todo", "también", "muy", "sobre",
+    "entre", "porque", "cuando", "donde", "desde", "hasta", "sus", "sin",
+    "hola", "gracias", "cómo", "estás", "todos", "puede",
+}
+
+
+def detect_language(text: str) -> str | None:
+    """纯本地超轻量语种检测，返回受支持基语种代码（zh/en/ja/ko/ru/fr/de/es）或 None。"""
+    if not text or not text.strip():
+        return None
+    # 采样前 2000 字符即可毫秒内高精度判定，避免超长文档重复扫描
+    sample = _URL_EMAIL_RE.sub(" ", text[:2000])
+    kana = len(_KANA_RE.findall(sample))
+    hangul = len(_HANGUL_RE.findall(sample))
+    cyrillic = len(_CYRILLIC_RE.findall(sample))
+    han = len(_HAN_ONLY_RE.findall(sample))
+    latin = len(_LATIN_CHAR_RE.findall(sample))
+    total = kana + hangul + cyrillic + han + latin
+    if total == 0:
+        return None
+
+    # 1. 日文：出现假名即强特征（区分于纯汉字中文）
+    if kana >= 1 and (
+        (kana + han) / total >= 0.30
+        or (kana >= 2 and kana >= hangul and kana * 2.5 >= latin)
+    ):
+        return "ja"
+
+    # 2. 韩文：谚文独占区段
+    if hangul >= 1 and (
+        hangul == total
+        or (hangul >= 2 and (hangul * 2.5) / (hangul * 2.5 + latin + han + cyrillic) >= 0.35)
+    ):
+        return "ko"
+
+    # 3. 俄文：西里尔字母
+    if cyrillic >= 1 and (cyrillic == total or (cyrillic >= 2 and cyrillic / total >= 0.35)):
+        return "ru"
+
+    # 4. 中文：汉字按信息密度加权（1 汉字 ≈ 2.5 拉丁字母），准确识别中英混排提问
+    if han >= 1 and (han * 2.5) / (han * 2.5 + latin + cyrillic) >= 0.45:
+        return "zh"
+
+    # 5. 拉丁语系：在 en / fr / de / es 间做保守判别（无明显欧语证据时默认 en）
+    if latin >= 2 and latin / total >= 0.40:
+        low = sample.lower()
+        words = _LATIN_WORD_RE.findall(low)
+        scores = {"en": 0.0, "fr": 0.0, "de": 0.0, "es": 0.0}
+
+        # 专属变音/标点特征
+        scores["de"] += low.count("ß") * 4.0 + sum(low.count(c) for c in "äöü") * 1.5
+        scores["es"] += (
+            (low.count("ñ") + low.count("¿") + low.count("¡")) * 4.0
+            + sum(low.count(c) for c in "áíóú") * 1.0
+            + low.count("é") * 0.5
+        )
+        scores["fr"] += (
+            sum(low.count(c) for c in "çœæ") * 3.0
+            + sum(low.count(c) for c in "àèùêîôû") * 1.5
+            + low.count("é") * 0.7
+        )
+
+        # 高频功能词打分（每个不同词计一次，防止单个词重复刷分）
+        uniq_words = set(words)
+        scores["en"] += len(uniq_words & _STOPWORDS_EN) * 1.5
+        scores["fr"] += len(uniq_words & _STOPWORDS_FR) * 1.5
+        scores["de"] += len(uniq_words & _STOPWORDS_DE) * 1.5
+        scores["es"] += len(uniq_words & _STOPWORDS_ES) * 1.5
+
+        best_non_en = max(("fr", "de", "es"), key=lambda k: scores[k])
+        if scores[best_non_en] >= 3.0 and scores[best_non_en] >= scores["en"] + 2.0:
+            return best_non_en
+        return "en"
+
+    return None
+
+
+def resolve_auto_pair(
+    text: str,
+    current_pair: tuple[str, str] | None,
+    *,
+    downloaded_only: bool = True,
+) -> tuple[str, str] | None:
+    """根据源文本语种与当前语言对，决策是否需要自动切换引擎。
+
+    原则:
+      1. 源语种已与当前引擎一致时返回 None（绝不擅自把 NLLB 切回 Opus-MT 或改变目标语种）
+      2. 源语种命中当前目标语种时优先精确互换（保留同族引擎与外语方向偏好）
+      3. 源语种为全新外语时切到对应「外语 → 中文」方向
+      4. 默认仅切换到本地已下载权重的语言对，绝不意外弹出下载确认框打断用户
+    """
+    det = detect_language(text)
+    if det is None:
+        return None
+
+    cur_src = current_pair[0].split("_")[0] if current_pair else ""
+    cur_tgt = current_pair[1].split("_")[0] if current_pair else ""
+    prefer_nllb = bool(
+        current_pair
+        and (current_pair[0].endswith("_nllb") or current_pair[1].endswith("_nllb"))
+    )
+
+    if det == cur_src:
+        return None
+
+    candidates: list[tuple[str, str]] = []
+    if current_pair and det == cur_tgt:
+        # 双向互译：优先精确互换（如 en_nllb↔zh_nllb、en↔zh、ja↔zh）
+        candidates.append((current_pair[1], current_pair[0]))
+        if (cur_tgt, cur_src) not in candidates:
+            candidates.append((cur_tgt, cur_src))
+    elif det == "en":
+        candidates.extend(
+            [("en_nllb", "zh_nllb"), ("en", "zh")]
+            if prefer_nllb
+            else [("en", "zh"), ("en_nllb", "zh_nllb")]
+        )
+    elif det == "zh":
+        candidates.extend(
+            [("zh_nllb", "en_nllb"), ("zh", "en")]
+            if prefer_nllb
+            else [("zh", "en"), ("zh_nllb", "en_nllb")]
+        )
+    else:
+        candidates.append((det, "zh"))
+
+    for cand in candidates:
+        if cand not in MODEL_CATALOG:
+            continue
+        if cand == current_pair:
+            return None
+        if downloaded_only and not Translator.is_downloaded(*cand):
+            continue
+        return cand
+    return None

@@ -31,7 +31,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from engine import MODEL_CATALOG, Translator, make_passthrough
+from engine import MODEL_CATALOG, Translator, make_passthrough, resolve_auto_pair
+import glossary
 import history
 import ocr
 
@@ -238,6 +239,7 @@ class SnipTranslateWorker(QThread):
     """截图浮窗专用异步管线：离线 OCR 识别 → 流式翻译 → 写入历史。"""
 
     ocr_done = Signal(list, float)  # 识别文本行, OCR 耗时秒
+    pair_switched = Signal(tuple, object)  # 自动切换后的 (src, tgt), Translator
     chunk = Signal(list)  # 新完成译文行块
     finished_ok = Signal(str, str, float, int)  # 原文, 译文, 总耗时, 失败段数
     fail = Signal(str)
@@ -247,11 +249,16 @@ class SnipTranslateWorker(QThread):
         image_bytes: bytes,
         translator: Translator | None,
         glossary_applier=None,
+        *,
+        auto_detect: bool = False,
+        glossary_enabled: bool = True,
     ) -> None:
         super().__init__()
         self.image_bytes = image_bytes
         self.translator = translator
         self.glossary_applier = glossary_applier
+        self.auto_detect = auto_detect
+        self.glossary_enabled = glossary_enabled
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -273,22 +280,42 @@ class SnipTranslateWorker(QThread):
                 return
 
             src_text = "\n".join(lines)
-            if self.translator is None:
+            translator = self.translator
+            applier = self.glossary_applier
+
+            # 自动识别 OCR 文本语种并切换到本机已下载的对应引擎
+            if self.auto_detect and translator is not None:
+                new_pair = resolve_auto_pair(
+                    src_text, translator.pair, downloaded_only=True
+                )
+                if new_pair is not None and new_pair != translator.pair:
+                    try:
+                        new_tr = Translator.for_pair(*new_pair)
+                        if self._cancelled:
+                            return
+                        translator = new_tr
+                        gkey = f"{new_pair[0].split('_')[0]}>{new_pair[1].split('_')[0]}"
+                        applier = glossary.build_applier(gkey) if self.glossary_enabled else None
+                        self.pair_switched.emit(new_pair, new_tr)
+                    except Exception:
+                        pass
+
+            if translator is None:
                 self.fail.emit("当前语言引擎仍在加载中，可点下方「主窗编辑」稍后翻译")
                 return
 
             out_lines: list[str] = []
             errors: list[tuple[int, str]] = []
-            gen = self.translator.translate_stream(
+            gen = translator.translate_stream(
                 lines,
                 chunk_size=12,
-                passthrough=make_passthrough(self.translator.pair[1]),
+                passthrough=make_passthrough(translator.pair[1]),
                 should_stop=self._should_stop,
                 sentence_split=True,
-                join_sep=self.translator.join_sep,
-                split_lang=self.translator.split_lang,
+                join_sep=translator.join_sep,
+                split_lang=translator.split_lang,
                 errors=errors,
-                glossary=self.glossary_applier,
+                glossary=applier,
             )
             for block, _d, _t in gen:
                 if self._cancelled:
@@ -305,7 +332,7 @@ class SnipTranslateWorker(QThread):
             if tgt_text.strip():
                 try:
                     history.add(
-                        direction=self.translator.label,
+                        direction=translator.label,
                         source=src_text,
                         target=tgt_text,
                         segments=len(lines),
@@ -471,6 +498,11 @@ class SnipResultPopup(QFrame):
             self.tgt_edit.setPlainText("未在选区内识别到可翻译的文字，可点「重截」放大框选重试。")
             return
         self.status_label.setText(f"识别 {len(lines)} 行，翻译中…")
+
+    def on_pair_switched(self, pair: tuple[str, str]) -> None:
+        self._pair = pair
+        if pair in MODEL_CATALOG:
+            self.dir_badge.setText(MODEL_CATALOG[pair]["label"])
 
     def on_chunk(self, block: list[str]) -> None:
         self._out_lines.extend(block)

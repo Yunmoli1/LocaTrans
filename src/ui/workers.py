@@ -6,8 +6,9 @@ from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
-from engine import MODEL_CATALOG, Translator, make_passthrough
+from engine import MODEL_CATALOG, Translator, make_passthrough, resolve_auto_pair
 import formats
+import glossary
 import model_manager
 import ocr
 
@@ -138,6 +139,9 @@ class FileWorker(QThread):
         bilingual: bool,
         central_root: Path | None,
         glossary_applier=None,
+        *,
+        auto_detect: bool = False,
+        glossary_enabled: bool = True,
     ) -> None:
         super().__init__()
         self.files = files
@@ -145,13 +149,14 @@ class FileWorker(QThread):
         self.bilingual = bilingual
         self.central_root = central_root  # None = 保存到原文件旁
         self.glossary_applier = glossary_applier
+        self.auto_detect = auto_detect
+        self.glossary_enabled = glossary_enabled
         self._cancelled = False
 
     def cancel(self) -> None:
         self._cancelled = True
 
     def run(self) -> None:
-        passthrough = make_passthrough(self.translator.pair[1])
         n_files = len(self.files)
         for idx, f in enumerate(self.files, 1):
             if self._cancelled:
@@ -178,23 +183,46 @@ class FileWorker(QThread):
                     self.file_done.emit(str(f), msg, "")
                     continue
 
+                file_tr = self.translator
+                file_applier = self.glossary_applier
+                if self.auto_detect:
+                    sample = "\n".join(t for t in texts[:40] if t.strip())[:2000]
+                    new_pair = resolve_auto_pair(
+                        sample, file_tr.pair, downloaded_only=True
+                    )
+                    if new_pair is not None and new_pair != file_tr.pair:
+                        try:
+                            file_tr = Translator.for_pair(*new_pair)
+                            gkey = f"{new_pair[0].split('_')[0]}>{new_pair[1].split('_')[0]}"
+                            file_applier = (
+                                glossary.build_applier(gkey)
+                                if self.glossary_enabled
+                                else None
+                            )
+                            self.file_progress.emit(
+                                f"{prefix} · 自动识别并切换为 {file_tr.label}", 0, 0
+                            )
+                        except Exception:
+                            pass
+
+                passthrough = make_passthrough(file_tr.pair[1])
                 self.file_stage.emit(str(f), f"翻译中 {idx}/{n_files}")
                 translations: list[str] = []
                 errors: list[tuple[int, str]] = []
-                gen = self.translator.translate_stream(
+                gen = file_tr.translate_stream(
                     texts,
                     passthrough=passthrough,
                     should_stop=lambda: self._cancelled,
                     sentence_split=True,
-                    join_sep=self.translator.join_sep,
-                    split_lang=self.translator.split_lang,
+                    join_sep=file_tr.join_sep,
+                    split_lang=file_tr.split_lang,
                     errors=errors,
-                    glossary=self.glossary_applier,
+                    glossary=file_applier,
                 )
                 for block, d, t in gen:
                     translations.extend(block)
                     self.file_progress.emit(
-                        f"{prefix} · 翻译中 ({self.translator.label}) · {d}/{t} 段",
+                        f"{prefix} · 翻译中 ({file_tr.label}) · {d}/{t} 段",
                         d,
                         t,
                     )

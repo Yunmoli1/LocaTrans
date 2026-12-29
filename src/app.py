@@ -43,7 +43,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from engine import MODEL_CATALOG, Translator, evict_model_cache, make_passthrough
+from engine import (
+    MODEL_CATALOG,
+    Translator,
+    evict_model_cache,
+    make_passthrough,
+    resolve_auto_pair,
+)
 import formats
 import glossary
 import history
@@ -318,6 +324,8 @@ class MainWindow(QMainWindow):
             on_swap_pair=self._swap_pair,
             on_busy_changed=self._on_file_busy_changed,
             on_glossary_toggled=self._on_glossary_toggled,
+            on_auto_detect_toggled=self._on_auto_detect_toggled,
+            auto_detect_enabled=bool(self._cfg.get("auto_detect_lang", True)),
         )
         self.stack.addWidget(self.file_page)  # index 1
         self.history_view = HistoryView(
@@ -379,6 +387,14 @@ class MainWindow(QMainWindow):
         self.glossary_chk.setToolTip("启用后按左侧「术语表」页面配置的专有名词锁定译文")
         self.glossary_chk.toggled.connect(self._on_glossary_toggled)
         top.addWidget(self.glossary_chk)
+
+        self.auto_detect_chk = QCheckBox("自动切换")
+        self.auto_detect_chk.setChecked(bool(self._cfg.get("auto_detect_lang", True)))
+        self.auto_detect_chk.setToolTip(
+            "自动识别源文语种并切换到本机已下载的对应引擎（如中↔英/日/韩/法/俄/德/西）"
+        )
+        self.auto_detect_chk.toggled.connect(self._on_auto_detect_toggled)
+        top.addWidget(self.auto_detect_chk)
 
         self.auto_chk = QCheckBox("自动翻译")
         self.auto_chk.setChecked(bool(self._cfg.get("auto_translate", False)))
@@ -728,12 +744,19 @@ class MainWindow(QMainWindow):
             applier = glossary.build_applier(_glossary_pair_key(self.current_pair))
 
         worker = snipper.SnipTranslateWorker(
-            png_bytes, self.translator, glossary_applier=applier
+            png_bytes,
+            self.translator,
+            glossary_applier=applier,
+            auto_detect=self._is_auto_detect_enabled(),
+            glossary_enabled=glossary.is_global_enabled(),
         )
         worker.ocr_done.connect(
             lambda lines, dt, p=popup: p.on_ocr_done(lines, dt)
             if self._snip_popup is p
             else None
+        )
+        worker.pair_switched.connect(
+            lambda pair, tr, p=popup: self._on_snip_pair_switched(p, pair, tr)
         )
         worker.chunk.connect(
             lambda blk, p=popup: p.on_chunk(blk) if self._snip_popup is p else None
@@ -751,6 +774,18 @@ class MainWindow(QMainWindow):
         )
         self._snip_worker = worker
         worker.start()
+
+    def _on_snip_pair_switched(
+        self,
+        popup: snipper.SnipResultPopup,
+        pair: tuple[str, str],
+        translator: Translator,
+    ) -> None:
+        self.translators[pair] = translator
+        if self._snip_popup is popup:
+            popup.on_pair_switched(pair)
+        if not self._is_busy() and pair != self.current_pair:
+            self._apply_pair(pair, run_pending=False)
 
     def _on_snip_worker_ok(
         self,
@@ -825,7 +860,7 @@ class MainWindow(QMainWindow):
     def _apply_settings(
         self, cfg: dict, *, save: bool = True, announce: bool = True
     ) -> None:
-        self._cfg = dict(cfg)
+        self._cfg.update(cfg)
         if save:
             settings.save(self._cfg)
         settings.apply_hf_endpoint(self._cfg.get("hf_endpoint"))
@@ -1058,6 +1093,28 @@ class MainWindow(QMainWindow):
             else:
                 self._auto_timer.stop()
 
+    def _is_auto_detect_enabled(self) -> bool:
+        if hasattr(self, "auto_detect_chk"):
+            return self.auto_detect_chk.isChecked()
+        return bool(self._cfg.get("auto_detect_lang", True))
+
+    def _on_auto_detect_toggled(self, on: bool) -> None:
+        enabled = bool(on)
+        self._cfg["auto_detect_lang"] = enabled
+        settings.save({"auto_detect_lang": enabled})
+        for chk in (
+            getattr(self, "auto_detect_chk", None),
+            getattr(getattr(self, "file_page", None), "auto_detect_chk", None),
+        ):
+            if chk is not None and chk.isChecked() != enabled:
+                chk.blockSignals(True)
+                chk.setChecked(enabled)
+                chk.blockSignals(False)
+        self.statusBar().showMessage(
+            "已开启自动识别语言并切换引擎" if enabled else "已关闭自动切换引擎",
+            2500,
+        )
+
     def _on_auto_translate_toggled(self, on: bool) -> None:
         self._cfg["auto_translate"] = bool(on)
         settings.save({"auto_translate": bool(on)})
@@ -1227,7 +1284,7 @@ class MainWindow(QMainWindow):
             self._apply_pair(self.current_pair)
         self.statusBar().showMessage(f"语言对加载失败: {msg}")
 
-    def _apply_pair(self, pair: tuple[str, str]) -> None:
+    def _apply_pair(self, pair: tuple[str, str], *, run_pending: bool = True) -> None:
         self.current_pair = pair
         self.translator = self.translators[pair]
         self._sync_pair_combos_selection(pair)
@@ -1250,7 +1307,7 @@ class MainWindow(QMainWindow):
             self._cfg["last_pair"] = pair_key
             settings.save({"last_pair": pair_key})
         self.statusBar().showMessage(f"引擎就绪：{self.translator.label}", 4000)
-        if self._pending_auto_translate:
+        if run_pending and self._pending_auto_translate:
             self._pending_auto_translate = False
             if self.source.toPlainText().strip() and not self._is_busy():
                 self._start_translate()
@@ -1329,11 +1386,26 @@ class MainWindow(QMainWindow):
     def _start_translate(self) -> None:
         if self.translator is None or self._is_busy():
             return
-        sentences = split_lines(self.source.toPlainText())
+        raw_text = self.source.toPlainText()
+        sentences = split_lines(raw_text)
         if not sentences:
             return
         self._auto_timer.stop()
-        self._last_translated_key = (self.current_pair, self.source.toPlainText())
+
+        # 自动识别源文语种并切换到本机已下载的对应引擎
+        if self._is_auto_detect_enabled():
+            target_pair = resolve_auto_pair(
+                raw_text, self.current_pair, downloaded_only=True
+            )
+            if target_pair is not None and target_pair != self.current_pair:
+                if target_pair in self.translators:
+                    self._apply_pair(target_pair, run_pending=False)
+                else:
+                    self._pending_auto_translate = True
+                    self._switch_pair(target_pair)
+                    return
+
+        self._last_translated_key = (self.current_pair, raw_text)
         self.btn.setText("停 止")
         _set_btn_danger(self.btn, True)
         self._set_pair_controls_enabled(False)

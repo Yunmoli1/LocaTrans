@@ -47,6 +47,8 @@ class FileTranslatePage(QWidget):
         on_swap_pair,
         on_busy_changed,
         on_glossary_toggled,
+        on_auto_detect_toggled=None,
+        auto_detect_enabled: bool = True,
     ) -> None:
         super().__init__()
         self.setObjectName("pageRoot")
@@ -56,6 +58,7 @@ class FileTranslatePage(QWidget):
         self.on_swap_pair = on_swap_pair
         self.on_busy_changed = on_busy_changed
         self.on_glossary_toggled = on_glossary_toggled
+        self.on_auto_detect_toggled = on_auto_detect_toggled
         self.worker: FileWorker | None = None
         self._current_out: Path | None = None
 
@@ -92,6 +95,15 @@ class FileTranslatePage(QWidget):
         self.engine_label.setObjectName("engineBadge")
         top.addWidget(self.engine_label)
         top.addStretch(1)
+
+        self.auto_detect_chk = QCheckBox("自动切换")
+        self.auto_detect_chk.setChecked(bool(auto_detect_enabled))
+        self.auto_detect_chk.setToolTip(
+            "按每个文件的内容自动识别源语种，并切换到本机已下载的对应引擎"
+        )
+        if self.on_auto_detect_toggled is not None:
+            self.auto_detect_chk.toggled.connect(self.on_auto_detect_toggled)
+        top.addWidget(self.auto_detect_chk)
 
         self.start_btn = QPushButton("开始翻译")
         self.start_btn.setObjectName("primaryBtn")
@@ -326,6 +338,7 @@ class FileTranslatePage(QWidget):
             self.bilingual,
             self.central_chk,
             self.glossary_chk,
+            self.auto_detect_chk,
         ):
             b.setEnabled(editable)
 
@@ -348,13 +361,19 @@ class FileTranslatePage(QWidget):
         central_root = (
             app_root() / "translations" if self.central_chk.isChecked() else None
         )
-        applier = glossary.build_applier(_glossary_pair_key(translator.pair))
+        applier = (
+            glossary.build_applier(_glossary_pair_key(translator.pair))
+            if glossary.is_global_enabled()
+            else None
+        )
         self.worker = FileWorker(
             files,
             translator,
             self.bilingual.isChecked(),
             central_root,
             glossary_applier=applier,
+            auto_detect=self.auto_detect_chk.isChecked(),
+            glossary_enabled=glossary.is_global_enabled(),
         )
         self.worker.file_started.connect(self._on_file_started)
         self.worker.file_stage.connect(self._on_file_stage)
