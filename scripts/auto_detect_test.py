@@ -80,6 +80,11 @@ def test_detection_and_policy() -> None:
     assert resolve_auto_pair("Привет мир", ("en", "zh"), downloaded_only=False) == ("ru", "zh")
     assert resolve_auto_pair("Bonjour, je suis étudiant.", ("en", "zh"), downloaded_only=False) == ("fr", "zh")
     assert resolve_auto_pair("Das ist ein großes Haus.", ("en", "zh"), downloaded_only=False) == ("de", "zh")
+    assert resolve_auto_pair("Ich liebe dich.", ("en", "zh"), downloaded_only=False) == ("de", "zh")
+    assert resolve_auto_pair("Ich liebe dich.", ("de", "zh"), downloaded_only=False) is None
+    assert resolve_auto_pair("Hallo", ("de", "zh"), downloaded_only=False) is None
+    assert resolve_auto_pair("Merci beaucoup", ("fr", "zh"), downloaded_only=False) is None
+    assert resolve_auto_pair("The empire must pay its debts.", ("de", "zh"), downloaded_only=False) == ("en", "zh")
     assert resolve_auto_pair("¿Cómo estás hoy?", ("en", "zh"), downloaded_only=False) == ("es", "zh")
 
     # 未下载时绝不强行切到未下载模型
@@ -110,6 +115,10 @@ def test_gui_and_snip() -> None:
         assert win.current_pair == ("en", "zh")
         assert win.auto_detect_chk.isChecked() is True
         assert win.file_page.auto_detect_chk.isChecked() is True
+        # 验证默认窗口宽度下顶部工具栏最右端的「翻 译」按钮完全在窗口内不裁切
+        qt_app.processEvents()
+        btn_right = win.btn.mapTo(win, win.btn.rect().bottomRight()).x()
+        assert btn_right <= win.width(), f"translate button clipped: {btn_right} > {win.width()}"
 
         # 3. 当前 en->zh，直接输入中文翻译 → 自动切换为 zh->en 并翻出英文
         win.source.setPlainText("帝国必须偿还债务。")

@@ -112,16 +112,34 @@ def should_passthrough(text: str) -> bool:
 
 # ---- 复读抑制 ----
 
-# 连续重复≥3次的片段（允许中间夹杂空格，如 "你好 你好 你好 你好"）折叠为1次
+# 1. 连续重复≥3次的多字片段（允许中间夹杂空格，如 "你好 你好 你好"）折叠为1次
 _REPEAT_RE = re.compile(r"(.{2,}?)(?:\s*\1){2,}")
+# 2. 空白分隔的连续相同 CJK 词/单字（如 "人 人"、"水 水"、"你好 你好"），不误伤无空格正常叠词（"谢谢"/"慢慢"）
+_CJK_SPACED_REPEAT_RE = re.compile(
+    r"([\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+)(?:\s+\1)+"
+)
+# 3. 整条短译文恰好完全由同一个 2+ 字词组重复 2 遍构成（如 "计算机计算机"、"苹果苹果"、"您好，您好。"）
+_WHOLE_DUP_RE = re.compile(r"^(.{2,}?)(?:[\s,，、]+\1|\1)([。！？.!?]*)$")
+_KEEP_ABAB_ZH = {
+    "研究", "讨论", "休息", "考虑", "商量", "整理", "清理", "检查", "打听", "了解",
+    "学习", "体验", "感受", "思考", "放松", "沟通", "交流", "测试", "尝试", "练习",
+    "复习", "预习", "打扫", "收拾", "活动", "锻炼", "溜达", "介绍", "解释", "准备",
+}
 
 
 def collapse_repeats(text: str) -> str:
-    """抑制 NMT 对短输入的复读（如 Name→名称名称名称… / Hello→你好 你好 你好），保留正常叠词。"""
+    """抑制 NMT 对短输入的复读（如 computer→计算机计算机、human→人 人、Name→名称名称名称…），保留正常叠词。"""
     prev = None
     while prev != text:
         prev = text
         text = _REPEAT_RE.sub(r"\1", text)
+        text = _CJK_SPACED_REPEAT_RE.sub(r"\1", text)
+    s = text.strip()
+    m = _WHOLE_DUP_RE.match(s)
+    if m:
+        unit, punct = m.group(1).strip(), m.group(2)
+        if unit and unit not in _KEEP_ABAB_ZH:
+            return unit + punct
     return text
 
 
@@ -548,7 +566,11 @@ class Translator:
     # ---- 编解码与超长切分辅助 ----
 
     def _encode(self, text: str) -> list[str]:
-        return self.tokenizer.encode_tokens(_sanitize_input(text))
+        tokens = self.tokenizer.encode_tokens(_sanitize_input(text))
+        if self.family == "nllb" and self.src_lang:
+            # NLLB-200 必须以源语言代码 token 开头（该 token 在 CTranslate2 共享词表中，不在 spm 中）
+            return [self.src_lang, *tokens]
+        return tokens
 
     def _decode(self, tokens: list[str]) -> str:
         return self.tokenizer.decode_tokens(tokens)
@@ -710,7 +732,12 @@ class Translator:
                 spans.append((start, len(flat_encoded)))
 
         flat_outs = self._translate_encoded_batch(flat_encoded, max_batch_size=max_batch_size)
-        return [self.join_sep.join(flat_outs[s:e]) for s, e in spans]
+        merged: list[str] = []
+        for orig, (s, e) in zip(texts, spans):
+            out = self.join_sep.join(flat_outs[s:e])
+            # 若模型面对异语种/异常输入吐出空串，回退原文，避免界面静默空白
+            merged.append(out if (out.strip() or not orig.strip()) else orig)
+        return merged
 
     def translate(self, text: str, glossary=None) -> str:
         """翻译一段文本（与批量接口保持一致：支持 NLLB、超长自动切分、术语保护与后处理）。"""
@@ -892,29 +919,70 @@ _STOPWORDS_EN = {
     "with", "from", "for", "not", "but", "you", "they", "what", "when",
     "where", "which", "will", "would", "can", "could", "should", "into",
     "about", "there", "their", "your", "been", "and", "of", "to", "in",
+    "must", "its", "it", "he", "she", "we", "do", "does", "did", "be",
+    "by", "on", "at", "as", "or", "if", "my", "our", "his", "her",
+    "all", "more", "very", "how", "why", "who", "thank", "thanks", "please",
 }
 _STOPWORDS_FR = {
     "les", "des", "une", "dans", "pour", "pas", "que", "qui", "avec", "sur",
     "sont", "mais", "nous", "vous", "très", "tout", "cette", "aussi", "être",
     "avoir", "fait", "comme", "plus", "est", "aux", "ces", "chez", "sans",
     "dont", "où", "je", "suis", "bonjour", "merci", "comment", "allez",
+    "beaucoup", "salut", "oui", "toi", "moi", "aime", "bien", "bon", "soir",
+    "pourquoi", "toujours", "jamais", "monde",
 }
 _STOPWORDS_DE = {
     "der", "die", "das", "und", "ist", "nicht", "ein", "eine", "mit", "auf",
     "für", "sich", "von", "den", "dem", "des", "sind", "auch", "wir", "sie",
     "werden", "haben", "oder", "aber", "über", "nach", "bei", "aus", "zum",
     "zur", "wird", "ich", "sehr", "guten", "danke", "bitte", "kann",
+    "dich", "mich", "dir", "mir", "liebe", "tag", "morgen", "abend", "hallo",
+    "wie", "geht", "bist", "bin", "was", "wer", "warum", "nein", "welt",
 }
 _STOPWORDS_ES = {
     "los", "las", "que", "por", "para", "con", "una", "del", "como", "pero",
     "más", "este", "esta", "está", "son", "todo", "también", "muy", "sobre",
     "entre", "porque", "cuando", "donde", "desde", "hasta", "sus", "sin",
     "hola", "gracias", "cómo", "estás", "todos", "puede",
+    "buenos", "buenas", "días", "tardes", "noches", "quiero", "amo", "mucho",
+    "bien", "soy", "eres", "qué", "dónde", "mundo",
 }
+_LATIN_LANGS = ("en", "fr", "de", "es")
 
 
-def detect_language(text: str) -> str | None:
-    """纯本地超轻量语种检测，返回受支持基语种代码（zh/en/ja/ko/ru/fr/de/es）或 None。"""
+def _score_latin_langs(sample: str) -> dict[str, float]:
+    low = sample.lower()
+    words = _LATIN_WORD_RE.findall(low)
+    scores = {"en": 0.0, "fr": 0.0, "de": 0.0, "es": 0.0}
+
+    # 专属变音/标点特征
+    scores["de"] += low.count("ß") * 4.0 + sum(low.count(c) for c in "äöü") * 1.5
+    scores["es"] += (
+        (low.count("ñ") + low.count("¿") + low.count("¡")) * 4.0
+        + sum(low.count(c) for c in "áíóú") * 1.0
+        + low.count("é") * 0.5
+    )
+    scores["fr"] += (
+        sum(low.count(c) for c in "çœæ") * 3.0
+        + sum(low.count(c) for c in "àèùêîôû") * 1.5
+        + low.count("é") * 0.7
+    )
+
+    # 高频功能词打分（每个不同词计一次，防止单个词重复刷分）
+    uniq_words = set(words)
+    scores["en"] += len(uniq_words & _STOPWORDS_EN) * 1.5
+    scores["fr"] += len(uniq_words & _STOPWORDS_FR) * 1.5
+    scores["de"] += len(uniq_words & _STOPWORDS_DE) * 1.5
+    scores["es"] += len(uniq_words & _STOPWORDS_ES) * 1.5
+    return scores
+
+
+def detect_language(text: str, *, current_src: str | None = None) -> str | None:
+    """纯本地超轻量语种检测，返回受支持基语种代码（zh/en/ja/ko/ru/fr/de/es）或 None。
+
+    当提供 current_src 且其本身属于拉丁语系（en/fr/de/es）时，拉丁短句若无压倒性异语种证据，
+    将优先保持 current_src，避免德/法/西短句被无证据地误抢切回英文。
+    """
     if not text or not text.strip():
         return None
     # 采样前 2000 字符即可毫秒内高精度判定，避免超长文档重复扫描
@@ -950,34 +1018,20 @@ def detect_language(text: str) -> str | None:
     if han >= 1 and (han * 2.5) / (han * 2.5 + latin + cyrillic) >= 0.45:
         return "zh"
 
-    # 5. 拉丁语系：在 en / fr / de / es 间做保守判别（无明显欧语证据时默认 en）
+    # 5. 拉丁语系：在 en / fr / de / es 间做带粘性先验的保守判别
     if latin >= 2 and latin / total >= 0.40:
-        low = sample.lower()
-        words = _LATIN_WORD_RE.findall(low)
-        scores = {"en": 0.0, "fr": 0.0, "de": 0.0, "es": 0.0}
-
-        # 专属变音/标点特征
-        scores["de"] += low.count("ß") * 4.0 + sum(low.count(c) for c in "äöü") * 1.5
-        scores["es"] += (
-            (low.count("ñ") + low.count("¿") + low.count("¡")) * 4.0
-            + sum(low.count(c) for c in "áíóú") * 1.0
-            + low.count("é") * 0.5
-        )
-        scores["fr"] += (
-            sum(low.count(c) for c in "çœæ") * 3.0
-            + sum(low.count(c) for c in "àèùêîôû") * 1.5
-            + low.count("é") * 0.7
-        )
-
-        # 高频功能词打分（每个不同词计一次，防止单个词重复刷分）
-        uniq_words = set(words)
-        scores["en"] += len(uniq_words & _STOPWORDS_EN) * 1.5
-        scores["fr"] += len(uniq_words & _STOPWORDS_FR) * 1.5
-        scores["de"] += len(uniq_words & _STOPWORDS_DE) * 1.5
-        scores["es"] += len(uniq_words & _STOPWORDS_ES) * 1.5
+        scores = _score_latin_langs(sample)
+        cur_base = current_src.split("_")[0] if current_src else ""
+        if cur_base in _LATIN_LANGS:
+            # 当前已在拉丁语系中：仅当其他语种拥有明确、显著更高的证据时才跨语种切换
+            others = [k for k in _LATIN_LANGS if k != cur_base]
+            best_other = max(others, key=lambda k: scores[k])
+            if scores[best_other] >= 3.0 and scores[best_other] >= scores[cur_base] + 2.0:
+                return best_other
+            return cur_base
 
         best_non_en = max(("fr", "de", "es"), key=lambda k: scores[k])
-        if scores[best_non_en] >= 3.0 and scores[best_non_en] >= scores["en"] + 2.0:
+        if scores[best_non_en] >= 2.5 and scores[best_non_en] >= scores["en"] + 1.5:
             return best_non_en
         return "en"
 
@@ -994,16 +1048,17 @@ def resolve_auto_pair(
 
     原则:
       1. 源语种已与当前引擎一致时返回 None（绝不擅自把 NLLB 切回 Opus-MT 或改变目标语种）
-      2. 源语种命中当前目标语种时优先精确互换（保留同族引擎与外语方向偏好）
-      3. 源语种为全新外语时切到对应「外语 → 中文」方向
-      4. 默认仅切换到本地已下载权重的语言对，绝不意外弹出下载确认框打断用户
+      2. 拉丁语系内部坚持粘性先验，防止德/法/西短句被误切回英文
+      3. 源语种命中当前目标语种时优先精确互换（保留同族引擎与外语方向偏好）
+      4. 源语种为全新外语时切到对应「外语 → 中文」方向
+      5. 默认仅切换到本地已下载权重的语言对，绝不意外弹出下载确认框打断用户
     """
-    det = detect_language(text)
+    cur_src = current_pair[0].split("_")[0] if current_pair else ""
+    cur_tgt = current_pair[1].split("_")[0] if current_pair else ""
+    det = detect_language(text, current_src=cur_src or None)
     if det is None:
         return None
 
-    cur_src = current_pair[0].split("_")[0] if current_pair else ""
-    cur_tgt = current_pair[1].split("_")[0] if current_pair else ""
     prefer_nllb = bool(
         current_pair
         and (current_pair[0].endswith("_nllb") or current_pair[1].endswith("_nllb"))

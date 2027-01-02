@@ -360,11 +360,11 @@ class MainWindow(QMainWindow):
         bar = QFrame()
         bar.setObjectName("topBar")
         top = QHBoxLayout(bar)
-        top.setContentsMargins(12, 8, 12, 8)
-        top.setSpacing(8)
+        top.setContentsMargins(10, 8, 10, 8)
+        top.setSpacing(6)
 
         self.pair_combo = QComboBox()
-        self.pair_combo.setMinimumWidth(190)
+        self.pair_combo.setMinimumWidth(168)
         _populate_pair_combo(self.pair_combo)
         self.pair_combo.currentIndexChanged.connect(
             lambda _i: self._on_pair_selected_from(self.pair_combo)
@@ -414,7 +414,7 @@ class MainWindow(QMainWindow):
 
         self.btn = QPushButton("翻 译")
         self.btn.setObjectName("primaryBtn")
-        self.btn.setMinimumWidth(116)
+        self.btn.setMinimumWidth(86)
         self.btn.setEnabled(False)
         self.btn.setToolTip("开始翻译（Ctrl+Enter）")
         self.btn.clicked.connect(self._on_btn)
@@ -1289,12 +1289,18 @@ class MainWindow(QMainWindow):
         self.translator = self.translators[pair]
         self._sync_pair_combos_selection(pair)
         desc = (
+            "NLLB-200 · 离线"
+            if self.translator.family == "nllb"
+            else "Opus-MT · 离线"
+        )
+        full_desc = (
             "NLLB-200 · CPU/INT8 · 完全离线"
             if self.translator.family == "nllb"
             else "Opus-MT · CPU/INT8 · 完全离线"
         )
         for lbl in self._all_engine_labels():
             lbl.setText(desc)
+            lbl.setToolTip(full_desc)
         idle = not self._is_busy()
         self._set_pair_controls_enabled(idle)
         self.btn.setEnabled(self.worker is None and (not hasattr(self, "file_page") or self.file_page.worker is None))
